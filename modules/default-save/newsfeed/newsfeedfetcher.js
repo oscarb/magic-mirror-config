@@ -1,188 +1,165 @@
-const crypto = require("node:crypto");
 const stream = require("node:stream");
-const FeedMe = require("feedme");
+const FeedParser = require("feedparser");
 const iconv = require("iconv-lite");
-const { htmlToText } = require("html-to-text");
 const Log = require("logger");
-const NodeHelper = require("node_helper");
+const { normalizeFeedItem } = require("./feeditem");
+const HTTPFetcher = require("#http_fetcher");
+
+// The complete set of basic formatting tags users are allowed to opt into via the
+// `allowedBasicHtmlTags` config option. These are inline emphasis / line-break tags that
+// never carry attributes once sanitized, so they cannot be used for injection. Anything
+// requested outside this list is ignored (see the constructor below).
+const SAFE_HTML_TAGS = ["b", "strong", "i", "em", "u", "br", "code", "s", "sub", "sup"];
 
 /**
- * Responsible for requesting an update on the set interval and broadcasting the data.
- * @param {string} url URL of the news feed.
- * @param {number} reloadInterval Reload interval in milliseconds.
- * @param {string} encoding Encoding of the feed.
- * @param {boolean} logFeedWarnings If true log warnings when there is an error parsing a news article.
- * @param {boolean} useCorsProxy If true cors proxy is used for article url's.
+ * NewsfeedFetcher - Fetches and parses RSS/Atom feed data
+ * Uses HTTPFetcher for HTTP handling with intelligent error handling
  * @class
  */
-const NewsfeedFetcher = function (url, reloadInterval, encoding, logFeedWarnings, useCorsProxy) {
-	let reloadTimer = null;
-	let items = [];
-	let reloadIntervalMS = reloadInterval;
+class NewsfeedFetcher {
 
-	let fetchFailedCallback = function () {};
-	let itemsReceivedCallback = function () {};
+	/**
+	 * Creates a new NewsfeedFetcher instance
+	 * @param {string} url - The URL of the news feed to fetch
+	 * @param {number} reloadInterval - Time in ms between fetches
+	 * @param {string} encoding - Encoding of the feed (e.g., 'UTF-8')
+	 * @param {boolean} logFeedWarnings - If true log warnings when there is an error parsing a news article
+	 * @param {boolean} useCorsProxy - If true cors proxy is used for article url's
+	 * @param {string[]} allowedBasicHtmlTags - Basic formatting tags to keep in title and description. Only tags from the safe list are honored; anything else is ignored.
+	 */
+	constructor (url, reloadInterval, encoding, logFeedWarnings, useCorsProxy, allowedBasicHtmlTags = []) {
+		this.url = url;
+		this.encoding = encoding;
+		this.logFeedWarnings = logFeedWarnings;
+		this.useCorsProxy = useCorsProxy;
 
-	if (reloadIntervalMS < 1000) {
-		reloadIntervalMS = 1000;
+		// Keep only tags from the hardcoded safe list; warn about (and ignore) anything else.
+		const requestedTags = (Array.isArray(allowedBasicHtmlTags) ? allowedBasicHtmlTags : []).map((tag) => String(tag).trim().toLowerCase());
+		this.allowedBasicHtmlTags = requestedTags.filter((tag) => SAFE_HTML_TAGS.includes(tag));
+		const ignoredTags = requestedTags.filter((tag) => !SAFE_HTML_TAGS.includes(tag));
+		if (ignoredTags.length > 0) {
+			Log.warn(`Ignoring unsupported allowedBasicHtmlTags [${ignoredTags.join(", ")}] for url ${url}. Allowed tags are: ${SAFE_HTML_TAGS.join(", ")}`);
+		}
+
+		this.items = [];
+		this.fetchFailedCallback = () => {};
+		this.itemsReceivedCallback = () => {};
+
+		// Use HTTPFetcher for HTTP handling (Composition)
+		this.httpFetcher = new HTTPFetcher({
+			url,
+			reloadInterval: Math.max(reloadInterval, 1000),
+			headers: {
+				"Cache-Control": "max-age=0, no-cache, no-store, must-revalidate",
+				Pragma: "no-cache"
+			}
+		});
+
+		// Wire up HTTPFetcher events
+		this.httpFetcher.on("response", (response) => void this.#handleResponse(response));
+		this.httpFetcher.on("error", (errorInfo) => this.fetchFailedCallback(this, errorInfo));
 	}
 
-	/* private methods */
-
 	/**
-	 * Request the new items.
+	 * Creates a parse error info object
+	 * @param {string} message - Error message
+	 * @param {Error} error - Original error
+	 * @returns {object} Error info object
 	 */
-	const fetchNews = () => {
-		clearTimeout(reloadTimer);
-		reloadTimer = null;
-		items = [];
-
-		const parser = new FeedMe();
-
-		parser.on("item", (item) => {
-			const title = item.title;
-			let description = item.description || item.summary || item.content || "";
-			const pubdate = item.pubdate || item.published || item.updated || item["dc:date"] || item["a10:updated"];
-			const url = item.url || item.link || "";
-
-			if (title && pubdate) {
-				// Convert HTML entities, codes and tag
-				description = htmlToText(description, {
-					wordwrap: false,
-					selectors: [
-						{ selector: "a", options: { ignoreHref: true, noAnchorUrl: true } },
-						{ selector: "br", format: "inlineSurround", options: { prefix: " " } },
-						{ selector: "img", format: "skip" }
-					]
-				});
-
-				items.push({
-					title: title,
-					description: description,
-					pubdate: pubdate,
-					url: url,
-					useCorsProxy: useCorsProxy,
-					hash: crypto.createHash("sha256").update(`${pubdate} :: ${title} :: ${url}`).digest("hex")
-				});
-			} else if (logFeedWarnings) {
-				Log.warn("Can't parse feed item:");
-				Log.warn(item);
-				Log.warn(`Title: ${title}`);
-				Log.warn(`Description: ${description}`);
-				Log.warn(`Pubdate: ${pubdate}`);
-			}
-		});
-
-		parser.on("end", () => {
-			this.broadcastItems();
-		});
-
-		parser.on("error", (error) => {
-			fetchFailedCallback(this, error);
-			scheduleTimer();
-		});
-
-		//"end" event is not broadcast if the feed is empty but "finish" is used for both
-		parser.on("finish", () => {
-			scheduleTimer();
-		});
-
-		parser.on("ttl", (minutes) => {
-			try {
-				// 86400000 = 24 hours is mentioned in the docs as maximum value:
-				const ttlms = Math.min(minutes * 60 * 1000, 86400000);
-				if (ttlms > reloadIntervalMS) {
-					reloadIntervalMS = ttlms;
-					Log.info(`Newsfeed-Fetcher: reloadInterval set to ttl=${reloadIntervalMS} for url ${url}`);
-				}
-			} catch (error) {
-				Log.warn(`Newsfeed-Fetcher: feed ttl is no valid integer=${minutes} for url ${url}`);
-			}
-		});
-
-		const nodeVersion = Number(process.version.match(/^v(\d+\.\d+)/)[1]);
-		const headers = {
-			"User-Agent": `Mozilla/5.0 (Node.js ${nodeVersion}) MagicMirror/${global.version}`,
-			"Cache-Control": "max-age=0, no-cache, no-store, must-revalidate",
-			Pragma: "no-cache"
+	#createParseError (message, error) {
+		return {
+			message,
+			status: null,
+			errorType: "PARSE_ERROR",
+			translationKey: "MODULE_ERROR_UNSPECIFIED",
+			retryAfter: this.httpFetcher.reloadInterval,
+			retryCount: 0,
+			url: this.url,
+			originalError: error
 		};
-
-		fetch(url, { headers: headers })
-			.then(NodeHelper.checkFetchStatus)
-			.then((response) => {
-				let nodeStream;
-				if (response.body instanceof stream.Readable) {
-					nodeStream = response.body;
-				} else {
-					nodeStream = stream.Readable.fromWeb(response.body);
-				}
-				nodeStream.pipe(iconv.decodeStream(encoding)).pipe(parser);
-			})
-			.catch((error) => {
-				fetchFailedCallback(this, error);
-				scheduleTimer();
-			});
-	};
+	}
 
 	/**
-	 * Schedule the timer for the next update.
+	 * Handles successful HTTP response
+	 * @param {Response} response - The fetch Response object
 	 */
-	const scheduleTimer = function () {
-		if (process.env.JEST_WORKER_ID === undefined) {
-			// only set timer when not running in jest
-			clearTimeout(reloadTimer);
-			reloadTimer = setTimeout(function () {
-				fetchNews();
-			}, reloadIntervalMS);
+	async #handleResponse (response) {
+		// 304 Not Modified has no body: keep previously fetched items and re-broadcast them.
+		if (response.status === 304) {
+			this.broadcastItems();
+			return;
 		}
-	};
 
-	/* public methods */
+		this.items = [];
+		const parser = new FeedParser();
+
+		parser.on("data", (item) => {
+			const normalizedItem = normalizeFeedItem(item, {
+				allowedBasicHtmlTags: this.allowedBasicHtmlTags,
+				useCorsProxy: this.useCorsProxy,
+				logFeedWarnings: this.logFeedWarnings
+			});
+			if (normalizedItem) {
+				this.items.push(normalizedItem);
+			}
+		});
+
+		parser.on("meta", () => {
+			const ttlNode = parser.meta["rss:ttl"];
+			const minutes = ttlNode && parseInt(ttlNode["#"], 10);
+			if (minutes) {
+				const ttlms = Math.min(minutes * 60 * 1000, 86400000);
+				if (ttlms > this.httpFetcher.reloadInterval) {
+					this.httpFetcher.reloadInterval = ttlms;
+					Log.info(`reloadInterval set to ttl=${ttlms} for url ${this.url}`);
+				}
+			}
+		});
+
+		try {
+			const nodeStream = response.body instanceof stream.Readable
+				? response.body
+				: stream.Readable.fromWeb(response.body);
+			await stream.promises.pipeline(nodeStream, iconv.decodeStream(this.encoding), parser);
+			this.broadcastItems();
+		} catch (error) {
+			Log.error(`${this.url} - Stream processing failed: ${error.message}`);
+			this.fetchFailedCallback(this, this.#createParseError(`Stream processing failed: ${error.message}`, error));
+		}
+	}
 
 	/**
 	 * Update the reload interval, but only if we need to increase the speed.
-	 * @param {number} interval Interval for the update in milliseconds.
+	 * @param {number} interval - Interval for the update in milliseconds.
 	 */
-	this.setReloadInterval = function (interval) {
-		if (interval > 1000 && interval < reloadIntervalMS) {
-			reloadIntervalMS = interval;
+	setReloadInterval (interval) {
+		if (interval > 1000 && interval < this.httpFetcher.reloadInterval) {
+			this.httpFetcher.reloadInterval = interval;
 		}
-	};
+	}
 
-	/**
-	 * Initiate fetchNews();
-	 */
-	this.startFetch = function () {
-		fetchNews();
-	};
+	startFetch () {
+		this.httpFetcher.startPeriodicFetch();
+	}
 
-	/**
-	 * Broadcast the existing items.
-	 */
-	this.broadcastItems = function () {
-		if (items.length <= 0) {
-			Log.info("Newsfeed-Fetcher: No items to broadcast yet.");
+	broadcastItems () {
+		if (this.items.length <= 0) {
+			Log.info("No items to broadcast yet.");
 			return;
 		}
-		Log.info(`Newsfeed-Fetcher: Broadcasting ${items.length} items.`);
-		itemsReceivedCallback(this);
-	};
+		Log.info(`Broadcasting ${this.items.length} items.`);
+		this.itemsReceivedCallback(this);
+	}
 
-	this.onReceive = function (callback) {
-		itemsReceivedCallback = callback;
-	};
+	/** @param {function(NewsfeedFetcher): void} callback - Called when items are received */
+	onReceive (callback) {
+		this.itemsReceivedCallback = callback;
+	}
 
-	this.onError = function (callback) {
-		fetchFailedCallback = callback;
-	};
-
-	this.url = function () {
-		return url;
-	};
-
-	this.items = function () {
-		return items;
-	};
-};
+	/** @param {function(NewsfeedFetcher, object): void} callback - Called on fetch error */
+	onError (callback) {
+		this.fetchFailedCallback = callback;
+	}
+}
 
 module.exports = NewsfeedFetcher;

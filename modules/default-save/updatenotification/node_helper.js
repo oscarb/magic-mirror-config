@@ -1,7 +1,8 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const NodeHelper = require("node_helper");
-const defaultModules = require("../defaultmodules");
+
+const defaultModules = require(`${global.root_path}/${global.defaultModulesDir}/defaultmodules`);
 const GitHelper = require("./git_helper");
 const UpdateHelper = require("./update_helper");
 
@@ -21,7 +22,7 @@ module.exports = NodeHelper.create({
 			return modules;
 		} else {
 			// get modules from modules-directory
-			const moduleDir = path.normalize(`${__dirname}/../../`);
+			const moduleDir = path.normalize(`${global.root_path}/modules`);
 			const getDirectories = (source) => {
 				return fs.readdirSync(source, { withFileTypes: true })
 					.filter((dirent) => dirent.isDirectory() && dirent.name !== "default")
@@ -45,11 +46,17 @@ module.exports = NodeHelper.create({
 
 	async socketNotificationReceived (notification, payload) {
 		switch (notification) {
-			case "CONFIG":
-				this.config = payload;
+			case "CONFIG": {
+				const serverConfig = this.getServerModuleConfig();
+				this.config = {
+					...payload, // Client config including defaults
+					...serverConfig, // Server config overrides client values
+					// Never accept update commands from the client.
+					updates: serverConfig.updates ?? []
+				};
 				this.updateHelper = new UpdateHelper(this.config);
-				await this.updateHelper.check_PM2_Process();
 				break;
+			}
 			case "MODULES":
 				// if this is the 1st time thru the update check process
 				if (!this.updateProcessStarted) {

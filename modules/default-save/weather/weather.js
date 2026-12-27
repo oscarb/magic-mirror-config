@@ -1,16 +1,16 @@
-/* global WeatherProvider, WeatherUtils, formatTime */
+/* global WeatherUtils, WeatherObject, formatTime */
 
 Module.register("weather", {
 	// Default module config.
 	defaults: {
 		weatherProvider: "openweathermap",
 		roundTemp: false,
-		type: "current", // current, forecast, daily (equivalent to forecast), hourly (only with OpenWeatherMap /onecall endpoint)
-		lang: config.language,
-		units: config.units,
-		tempUnits: config.units,
-		windUnits: config.units,
-		timeFormat: config.timeFormat,
+		type: "current", // current, forecast, daily (equivalent to forecast), hourly
+		lang: globalThis.config.language,
+		units: globalThis.config.units,
+		tempUnits: globalThis.config.units,
+		windUnits: globalThis.config.units,
+		timeFormat: globalThis.config.timeFormat,
 		updateInterval: 10 * 60 * 1000, // every 10 minutes
 		animationSpeed: 1000,
 		showFeelsLike: true,
@@ -41,30 +41,54 @@ Module.register("weather", {
 		onlyTemp: false,
 		colored: false,
 		absoluteDates: false,
-		hourlyForecastIncrements: 1
+		forecastDateFormat: "ddd", // format for forecast date display, e.g., "ddd" = Mon, "dddd" = Monday, "D MMM" = 18 Oct
+		hourlyForecastIncrements: 1,
+		themeDir: "",
+		themeCustomScripts: []
 	},
 
-	// Module properties.
-	weatherProvider: null,
+	// Module properties (all providers run server-side)
+	instanceId: null,
+	fetchedLocationName: null,
+	currentWeatherObject: null,
+	weatherForecastArray: null,
+	weatherHourlyArray: null,
 
 	// Can be used by the provider to display location of event if nothing else is specified
 	firstEvent: null,
 
+	getThemeDir () {
+		const td = this.config.themeDir.replace(/\/+$/, "");
+		if (td.length > 0) {
+			return `${td}/`;
+		} else {
+			return "";
+		}
+	},
+
 	// Define required scripts.
 	getStyles () {
-		return ["font-awesome.css", "weather-icons.css", "weather.css"];
+		return ["font-awesome.css", "weather-icons.css", `${this.getThemeDir()}weather.css`];
 	},
 
 	// Return the scripts that are necessary for the weather module.
 	getScripts () {
-		return ["moment.js", "weatherutils.js", "weatherobject.js", this.file("providers/overrideWrapper.js"), "weatherprovider.js", "suncalc.js", this.file(`providers/${this.config.weatherProvider.toLowerCase()}.js`)];
+		// Only load client-side dependencies for rendering
+		// All providers run server-side via node_helper
+		const resArr = ["moment.js", "weatherutils.js", "weatherobject.js", "suncalc.js"];
+		this.config.themeCustomScripts.forEach((element) => {
+			resArr.push(`${this.getThemeDir()}${element}`);
+		});
+		return resArr;
 	},
 
 	// Override getHeader method.
 	getHeader () {
-		if (this.config.appendLocationNameToHeader && this.weatherProvider) {
-			if (this.data.header) return `${this.data.header} ${this.weatherProvider.fetchedLocation()}`;
-			else return this.weatherProvider.fetchedLocation();
+		if (this.config.appendLocationNameToHeader) {
+			const locationName = this.fetchedLocationName || "";
+
+			if (this.data.header && locationName) return `${this.data.header} ${locationName}`;
+			else if (locationName) return locationName;
 		}
 
 		return this.data.header ? this.data.header : "";
@@ -75,10 +99,10 @@ Module.register("weather", {
 		moment.locale(this.config.lang);
 
 		if (this.config.useKmh) {
-			Log.warn("Your are using the deprecated config values 'useKmh'. Please switch to windUnits!");
+			Log.warn("[weather] Deprecation warning: Your are using the deprecated config values 'useKmh'. Please switch to windUnits!");
 			this.windUnits = "kmh";
 		} else if (this.config.useBeaufort) {
-			Log.warn("Your are using the deprecated config values 'useBeaufort'. Please switch to windUnits!");
+			Log.warn("[weather] Deprecation warning: Your are using the deprecated config values 'useBeaufort'. Please switch to windUnits!");
 			this.windUnits = "beaufort";
 		}
 		if (typeof this.config.showHumidity === "boolean") {
@@ -86,17 +110,32 @@ Module.register("weather", {
 			this.config.showHumidity = this.config.showHumidity ? "wind" : "none";
 		}
 
-		// Initialize the weather provider.
-		this.weatherProvider = WeatherProvider.initialize(this.config.weatherProvider, this);
+		// All providers run server-side: use stable identifier so reconnects don't spawn duplicate HTTPFetchers
+		this.instanceId = this.identifier;
 
-		// Let the weather provider know we are starting.
-		this.weatherProvider.start();
+		if (window.initWeatherTheme) window.initWeatherTheme(this);
+
+		Log.log(`[weather] Initializing server-side provider with instance ID: ${this.instanceId}`);
+
+		this.sendSocketNotification("INIT_WEATHER", {
+			instanceId: this.instanceId,
+			weatherProvider: this.config.weatherProvider,
+			...this.config
+		});
+
+		// Server-driven fetching - no client-side scheduling needed
 
 		// Add custom filters
 		this.addFilters();
+	},
 
-		// Schedule the first update.
-		this.scheduleUpdate(this.config.initialLoadDelay);
+	// Cleanup on module hide/suspend
+	stop () {
+		if (this.instanceId) {
+			this.sendSocketNotification("STOP_WEATHER", {
+				instanceId: this.instanceId
+			});
+		}
 	},
 
 	// Override notification handler.
@@ -105,10 +144,10 @@ Module.register("weather", {
 			const senderClasses = sender.data.classes.toLowerCase().split(" ");
 			if (senderClasses.indexOf(this.config.calendarClass.toLowerCase()) !== -1) {
 				this.firstEvent = null;
-				for (let event of payload) {
+				for (const event of payload) {
 					if (event.location || event.geo) {
 						this.firstEvent = event;
-						Log.debug("First upcoming event with location: ", event);
+						Log.debug("[weather] First upcoming event with location: ", event);
 						break;
 					}
 				}
@@ -120,38 +159,111 @@ Module.register("weather", {
 			this.indoorHumidity = this.roundValue(payload);
 			this.updateDom(300);
 		} else if (notification === "CURRENT_WEATHER_OVERRIDE" && this.config.allowOverrideNotification) {
-			this.weatherProvider.notificationReceived(payload);
+			// Override current weather with data from local sensors
+			if (this.currentWeatherObject) {
+				Object.assign(this.currentWeatherObject, payload);
+				this.updateDom(this.config.animationSpeed);
+			}
 		}
+	},
+
+	// Handle socket notifications from node_helper
+	socketNotificationReceived (notification, payload) {
+		if (payload.instanceId !== this.instanceId) {
+			return;
+		}
+
+		if (notification === "WEATHER_INITIALIZED") {
+			Log.log(`[weather] Provider initialized, location: ${payload.locationName}`);
+			this.fetchedLocationName = payload.locationName;
+			this.updateDom();
+			// Server-driven fetching - HTTPFetcher will send WEATHER_DATA automatically
+		} else if (notification === "WEATHER_DATA") {
+			this.handleWeatherData(payload);
+		} else if (notification === "WEATHER_ERROR") {
+			Log.error("[weather] Error from node_helper:", payload.error);
+		}
+	},
+
+	handleWeatherData (payload) {
+		const { type, data } = payload;
+
+		if (!data) {
+			return;
+		}
+
+		// Convert plain objects to WeatherObject instances
+		switch (type) {
+			case "current":
+				this.currentWeatherObject = this.createWeatherObject(data);
+				break;
+			case "forecast":
+			case "daily":
+				this.weatherForecastArray = data.map((d) => this.createWeatherObject(d));
+				break;
+			case "hourly":
+				this.weatherHourlyArray = data.map((d) => this.createWeatherObject(d));
+				break;
+			default:
+				Log.warn(`Unknown weather data type: ${type}`);
+				break;
+		}
+
+		this.updateAvailable();
+	},
+
+	createWeatherObject (data) {
+		const weather = new WeatherObject();
+		Object.assign(weather, {
+			...data,
+			// Convert to moment objects for template compatibility
+			date: data.date ? moment(data.date) : null,
+			sunrise: data.sunrise ? moment(data.sunrise) : null,
+			sunset: data.sunset ? moment(data.sunset) : null
+		});
+		return weather;
 	},
 
 	// Select the template depending on the display type.
 	getTemplate () {
 		switch (this.config.type.toLowerCase()) {
 			case "current":
-				return "current.njk";
+				return `${this.getThemeDir()}current.njk`;
 			case "hourly":
-				return "hourly.njk";
+				return `${this.getThemeDir()}hourly.njk`;
 			case "daily":
 			case "forecast":
-				return "forecast.njk";
+				return `${this.getThemeDir()}forecast.njk`;
 			//Make the invalid values use the "Loading..." from forecast
 			default:
-				return "forecast.njk";
+				return `${this.getThemeDir()}forecast.njk`;
 		}
 	},
 
 	// Add all the data to the template.
 	getTemplateData () {
-		const currentData = this.weatherProvider.currentWeather();
-		const forecastData = this.weatherProvider.weatherForecast();
+		const now = new Date();
+		// Filter out past entries, but keep the current hour (e.g. show 0:00 at 0:10).
+		// This ensures consistent behavior across all providers, regardless of whether
+		// a provider filters past entries itself.
+		const startOfHour = new Date(now);
+		startOfHour.setMinutes(0, 0, 0);
+		const upcomingHourlyData = this.weatherHourlyArray
+			?.filter((entry) => entry.date?.valueOf() >= startOfHour.getTime());
+		const hourlySourceData = upcomingHourlyData?.length ? upcomingHourlyData : this.weatherHourlyArray;
 
-		// Skip some hourly forecast entries if configured
-		const hourlyData = this.weatherProvider.weatherHourly()?.filter((e, i) => (i + 1) % this.config.hourlyForecastIncrements === this.config.hourlyForecastIncrements - 1);
+		const increment = this.config.hourlyForecastIncrements;
+		const keepByConfiguredIncrement = (_entry, index) => {
+			// Keep the existing offset behavior of hourlyForecastIncrements.
+			return (index + 1) % increment === increment - 1;
+		};
+
+		const hourlyData = hourlySourceData?.filter(keepByConfiguredIncrement);
 
 		return {
 			config: this.config,
-			current: currentData,
-			forecast: forecastData,
+			current: this.currentWeatherObject,
+			forecast: this.weatherForecastArray,
 			hourly: hourlyData,
 			indoor: {
 				humidity: this.indoorHumidity,
@@ -162,82 +274,83 @@ Module.register("weather", {
 
 	// What to do when the weather provider has new information available?
 	updateAvailable () {
-		Log.log("New weather information available.");
-		this.updateDom(0);
-		this.scheduleUpdate();
+		Log.log("[weather] New weather information available.");
+		if (window.updateWeatherTheme) {
+			window.updateWeatherTheme(this);
+		} else {
+			this.updateDom(300);
+		}
 
-		if (this.weatherProvider.currentWeather()) {
-			this.sendNotification("CURRENTWEATHER_TYPE", { type: this.weatherProvider.currentWeather().weatherType.replace("-", "_") });
+		const currentWeather = this.currentWeatherObject;
+
+		if (currentWeather) {
+			this.sendNotification("CURRENTWEATHER_TYPE", { type: currentWeather.weatherType?.replace("-", "_") });
 		}
 
 		const notificationPayload = {
 			currentWeather: this.config.units === "imperial"
-				? WeatherUtils.convertWeatherObjectToImperial(this.weatherProvider?.currentWeatherObject?.simpleClone()) ?? null
-				: this.weatherProvider?.currentWeatherObject?.simpleClone() ?? null,
+				? WeatherUtils.convertWeatherObjectToImperial(currentWeather?.simpleClone()) ?? null
+				: currentWeather?.simpleClone() ?? null,
 			forecastArray: this.config.units === "imperial"
-				? this.weatherProvider?.weatherForecastArray?.map((ar) => WeatherUtils.convertWeatherObjectToImperial(ar.simpleClone())) ?? []
-				: this.weatherProvider?.weatherForecastArray?.map((ar) => ar.simpleClone()) ?? [],
+				? this.getForecastArray()?.map((ar) => WeatherUtils.convertWeatherObjectToImperial(ar.simpleClone())) ?? []
+				: this.getForecastArray()?.map((ar) => ar.simpleClone()) ?? [],
 			hourlyArray: this.config.units === "imperial"
-				? this.weatherProvider?.weatherHourlyArray?.map((ar) => WeatherUtils.convertWeatherObjectToImperial(ar.simpleClone())) ?? []
-				: this.weatherProvider?.weatherHourlyArray?.map((ar) => ar.simpleClone()) ?? [],
-			locationName: this.weatherProvider?.fetchedLocationName,
-			providerName: this.weatherProvider.providerName
+				? this.getHourlyArray()?.map((ar) => WeatherUtils.convertWeatherObjectToImperial(ar.simpleClone())) ?? []
+				: this.getHourlyArray()?.map((ar) => ar.simpleClone()) ?? [],
+			locationName: this.fetchedLocationName,
+			providerName: this.config.weatherProvider
 		};
 
 		this.sendNotification("WEATHER_UPDATED", notificationPayload);
 	},
 
-	scheduleUpdate (delay = null) {
-		let nextLoad = this.config.updateInterval;
-		if (delay !== null && delay >= 0) {
-			nextLoad = delay;
-		}
-
-		setTimeout(() => {
-			switch (this.config.type.toLowerCase()) {
-				case "current":
-					this.weatherProvider.fetchCurrentWeather();
-					break;
-				case "hourly":
-					this.weatherProvider.fetchWeatherHourly();
-					break;
-				case "daily":
-				case "forecast":
-					this.weatherProvider.fetchWeatherForecast();
-					break;
-				default:
-					Log.error(`Invalid type ${this.config.type} configured (must be one of 'current', 'hourly', 'daily' or 'forecast')`);
-			}
-		}, nextLoad);
+	getForecastArray () {
+		return this.weatherForecastArray;
 	},
 
+	getHourlyArray () {
+		return this.weatherHourlyArray;
+	},
+
+	// scheduleUpdate removed - all providers use server-driven fetching via HTTPFetcher
+
 	roundValue (temperature) {
+		if (temperature === null || temperature === undefined) {
+			return "";
+		}
 		const decimals = this.config.roundTemp ? 0 : 1;
 		const roundValue = parseFloat(temperature).toFixed(decimals);
+		if (roundValue === "NaN") {
+			return "";
+		}
 		return roundValue === "-0" ? 0 : roundValue;
 	},
 
 	addFilters () {
 		this.nunjucksEnvironment().addFilter(
 			"formatTime",
-			function (date) {
+			(date) => {
 				return formatTime(this.config, date);
-			}.bind(this)
+			}
 		);
 
 		this.nunjucksEnvironment().addFilter(
 			"unit",
-			function (value, type, valueUnit) {
+			(value, type, valueUnit) => {
 				let formattedValue;
 				if (type === "temperature") {
-					formattedValue = `${this.roundValue(WeatherUtils.convertTemp(value, this.config.tempUnits))}°`;
-					if (this.config.degreeLabel) {
-						if (this.config.tempUnits === "metric") {
-							formattedValue += "C";
-						} else if (this.config.tempUnits === "imperial") {
-							formattedValue += "F";
-						} else {
-							formattedValue += "K";
+					if (value === null || value === undefined) {
+						formattedValue = "";
+					} else {
+						formattedValue = `${this.roundValue(WeatherUtils.convertTemp(value, this.config.tempUnits))}°`;
+						if (this.config.degreeLabel) {
+							if (this.config.tempUnits === "metric") {
+								formattedValue += "C";
+							} else if (this.config.tempUnits === "imperial") {
+								formattedValue += "F";
+							} else {
+								formattedValue += "K";
+							}
 						}
 					}
 				} else if (type === "precip") {
@@ -252,40 +365,40 @@ Module.register("weather", {
 					formattedValue = WeatherUtils.convertWind(value, this.config.windUnits);
 				}
 				return formattedValue;
-			}.bind(this)
+			}
 		);
 
 		this.nunjucksEnvironment().addFilter(
 			"roundValue",
-			function (value) {
+			(value) => {
 				return this.roundValue(value);
-			}.bind(this)
+			}
 		);
 
 		this.nunjucksEnvironment().addFilter(
 			"decimalSymbol",
-			function (value) {
+			(value) => {
 				return value.toString().replace(/\./g, this.config.decimalSymbol);
-			}.bind(this)
+			}
 		);
 
 		this.nunjucksEnvironment().addFilter(
 			"calcNumSteps",
-			function (forecast) {
+			(forecast) => {
 				return Math.min(forecast.length, this.config.maxNumberOfDays);
-			}.bind(this)
+			}
 		);
 
 		this.nunjucksEnvironment().addFilter(
 			"calcNumEntries",
-			function (dataArray) {
+			(dataArray) => {
 				return Math.min(dataArray.length, this.config.maxEntries);
-			}.bind(this)
+			}
 		);
 
 		this.nunjucksEnvironment().addFilter(
 			"opacity",
-			function (currentStep, numSteps) {
+			(currentStep, numSteps) => {
 				if (this.config.fade && this.config.fadePoint < 1) {
 					if (this.config.fadePoint < 0) {
 						this.config.fadePoint = 0;
@@ -300,7 +413,7 @@ Module.register("weather", {
 				} else {
 					return 1;
 				}
-			}.bind(this)
+			}
 		);
 	}
 });

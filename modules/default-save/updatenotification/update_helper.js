@@ -1,6 +1,5 @@
 const Exec = require("node:child_process").exec;
 const Spawn = require("node:child_process").spawn;
-const fs = require("node:fs");
 
 const Log = require("logger");
 
@@ -47,11 +46,9 @@ class Updater {
 		this.autoRestart = config.updateAutorestart;
 		this.moduleList = {};
 		this.updating = false;
-		this.usePM2 = false; // don't use pm2 by default
-		this.PM2Id = null; // pm2 process number
 		this.version = global.version;
 		this.root_path = global.root_path;
-		Log.info("updatenotification: Updater Class Loaded!");
+		Log.info("Updater Class Loaded!");
 	}
 
 	// [main command] parse if module update is needed
@@ -80,8 +77,8 @@ class Updater {
 		});
 
 		await Promise.all(parser);
-		let updater = Object.values(this.moduleList);
-		Log.debug("updatenotification Update Result:", updater);
+		const updater = Object.values(this.moduleList);
+		Log.debug("Update Result:", updater);
 		return updater;
 	}
 
@@ -95,7 +92,7 @@ class Updater {
 	 * };
 	 */
 	updateProcess (module) {
-		let Result = {
+		const Result = {
 			error: false,
 			updated: false,
 			needRestart: false
@@ -107,24 +104,24 @@ class Updater {
 		if (module.updateCommand) {
 			Command = module.updateCommand;
 		} else {
-			Log.warn(`updatenotification: Update of ${module.name} is not supported.`);
+			Log.warn(`Update of ${module.name} is not supported.`);
 			return Result;
 		}
-		Log.info(`updatenotification: Updating ${module.name}...`);
+		Log.info(`Updating ${module.name}...`);
 
 		return new Promise((resolve) => {
-			Exec(Command, { cwd: modulePath, timeout: this.timeout }, (error, stdout, stderr) => {
+			Exec(Command, { cwd: modulePath, timeout: this.timeout }, (error, stdout) => {
 				if (error) {
-					Log.error(`updatenotification: exec error: ${error}`);
+					Log.error(`exec error: ${error}`);
 					Result.error = true;
 				} else {
-					Log.info(`updatenotification: Update logs of ${module.name}: ${stdout}`);
+					Log.info(`Update logs of ${module.name}: ${stdout}`);
 					Result.updated = true;
 					if (this.autoRestart) {
-						Log.info("updatenotification: Update done");
-						setTimeout(() => this.restart(), 3000);
+						Log.info("Update done");
+						setTimeout(() => this.nodeRestart(), 3000);
 					} else {
-						Log.info("updatenotification: Update done, don't forget to restart MagicMirror!");
+						Log.info("Update done, don't forget to restart MagicMirror!");
 						Result.needRestart = true;
 					}
 				}
@@ -133,83 +130,41 @@ class Updater {
 		});
 	}
 
-	// restart rules (pm2 or node --run start)
-	restart () {
-		if (this.usePM2) this.pm2Restart();
-		else this.nodeRestart();
-	}
-
-	// restart MagicMiror with "pm2": use PM2Id for restart it
-	pm2Restart () {
-		Log.info("updatenotification: PM2 will restarting MagicMirror...");
-		const pm2 = require("pm2");
-		pm2.restart(this.PM2Id, (err, proc) => {
-			if (err) {
-				Log.error("updatenotification:[PM2] restart Error", err);
-			}
-		});
-	}
-
-	// restart MagicMiror with "node --run start"
+	/**
+	 * Restart the current MagicMirror process after a successful auto-update.
+	 * Under PM2 just exit and let PM2 respawn — spawning a child here would
+	 * race against PM2 and cause an EADDRINUSE conflict (see issue #4165).
+	 * Standalone: spawn a detached clone of the current process, then exit.
+	 */
 	nodeRestart () {
-		Log.info("updatenotification: Restarting MagicMirror...");
-		const out = process.stdout;
-		const err = process.stderr;
-		const subprocess = Spawn("node --run start", { cwd: this.root_path, shell: true, detached: true, stdio: ["ignore", out, err] });
-		subprocess.unref(); // detach the newly launched process from the master process
+		Log.info("Restarting MagicMirror...");
+
+		const isManagedByPm2 = process.env.pm_id !== undefined;
+		if (isManagedByPm2) {
+			Log.info("Running under PM2 — exiting for PM2 to respawn.");
+			process.exit(0);
+			return;
+		}
+
+		this._spawnDetachedSelf();
 		process.exit();
 	}
 
-	// Check using pm2
-	check_PM2_Process () {
-		Log.info("updatenotification: Checking PM2 using...");
-		return new Promise((resolve) => {
-			if (fs.existsSync("/.dockerenv")) {
-				Log.info("updatenotification: Running in docker container, not using PM2 ...");
-				resolve(false);
-				return;
-			}
+	/**
+	 * Spawn a detached clone of the current Node process (same binary + argv),
+	 * wired to the parent's stdout/stderr.
+	 */
+	_spawnDetachedSelf () {
+		const nodeBinary = process.argv[0];
+		const nodeArgs = process.argv.slice(1);
+		const spawnOptions = {
+			cwd: this.root_path,
+			detached: true,
+			stdio: ["ignore", process.stdout, process.stderr]
+		};
 
-			if (process.env.unique_id === undefined) {
-				Log.info("updatenotification: [PM2] You are not using pm2");
-				resolve(false);
-				return;
-			}
-
-			Log.debug(`updatenotification: [PM2] Search for pm2 id: ${process.env.pm_id} -- name: ${process.env.name} -- unique_id: ${process.env.unique_id}`);
-
-			const pm2 = require("pm2");
-			pm2.connect((err) => {
-				if (err) {
-					Log.error("updatenotification: [PM2]", err);
-					resolve(false);
-					return;
-				}
-				pm2.list((err, list) => {
-					if (err) {
-						Log.error("updatenotification: [PM2] Can't get process List!");
-						resolve(false);
-						return;
-					}
-					list.forEach((pm) => {
-						Log.debug(`updatenotification: [PM2] found pm2 process id: ${pm.pm_id} -- name: ${pm.name} -- unique_id: ${pm.pm2_env.unique_id}`);
-						if (pm.pm2_env.status === "online" && process.env.name === pm.name && +process.env.pm_id === +pm.pm_id && process.env.unique_id === pm.pm2_env.unique_id) {
-							this.PM2Id = pm.pm_id;
-							this.usePM2 = true;
-							Log.info(`updatenotification: [PM2] You are using pm2 with id: ${this.PM2Id} (${pm.name})`);
-							resolve(true);
-						} else {
-							Log.debug(`updatenotification: [PM2] pm2 process id: ${pm.pm_id} don't match...`);
-						}
-					});
-					pm2.disconnect();
-					if (!this.usePM2) {
-						Log.info("updatenotification: [PM2] You are not using pm2");
-						resolve(false);
-					}
-				});
-			});
-		});
+		const child = Spawn(nodeBinary, nodeArgs, spawnOptions);
+		child.unref();
 	}
 
 	// check if module is MagicMirror

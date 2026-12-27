@@ -8,7 +8,7 @@ Module.register("calendar", {
 		limitDays: 0, // Limit the number of days shown, 0 = no limit
 		pastDaysCount: 0,
 		displaySymbol: true,
-		defaultSymbol: "calendar-alt", // Fontawesome Symbol see https://fontawesome.com/cheatsheet?from=io
+		defaultSymbol: "calendar-days", // Fontawesome Symbol see https://fontawesome.com/search?ic=free&o=r
 		defaultSymbolClassName: "fas fa-fw fa-",
 		showLocation: false,
 		displayRepeatingCountTitle: false,
@@ -68,8 +68,6 @@ Module.register("calendar", {
 		updateOnFetch: true
 	},
 
-	requiresVersion: "2.1.0",
-
 	// Define required scripts.
 	getStyles () {
 		return ["calendar.css", "font-awesome.css"];
@@ -96,18 +94,18 @@ Module.register("calendar", {
 		Log.info(`Starting module: ${this.name}`);
 
 		if (this.config.colored) {
-			Log.warn("Your are using the deprecated config values 'colored'. Please switch to 'coloredSymbol' & 'coloredText'!");
+			Log.warn("[calendar] Your are using the deprecated config values 'colored'. Please switch to 'coloredSymbol' & 'coloredText'!");
 			this.config.coloredText = true;
 			this.config.coloredSymbol = true;
 		}
 		if (this.config.coloredSymbolOnly) {
-			Log.warn("Your are using the deprecated config values 'coloredSymbolOnly'. Please switch to 'coloredSymbol' & 'coloredText'!");
+			Log.warn("[calendar] Your are using the deprecated config values 'coloredSymbolOnly'. Please switch to 'coloredSymbol' & 'coloredText'!");
 			this.config.coloredText = false;
 			this.config.coloredSymbol = true;
 		}
 
 		// Set locale.
-		moment.updateLocale(config.language, CalendarUtils.getLocaleSpecification(config.timeFormat));
+		moment.updateLocale(globalThis.config.language, CalendarUtils.getLocaleSpecification(globalThis.config.timeFormat));
 
 		// clear data holder before start
 		this.calendarData = {};
@@ -143,7 +141,7 @@ Module.register("calendar", {
 
 			// we check user and password here for backwards compatibility with old configs
 			if (calendar.user && calendar.pass) {
-				Log.warn("Deprecation warning: Please update your calendar authentication configuration.");
+				Log.warn("[calendar] Deprecation warning: Please update your calendar authentication configuration.");
 				Log.warn("https://docs.magicmirror.builders/modules/calendar.html#configuration-options");
 				calendar.auth = {
 					user: calendar.user,
@@ -160,7 +158,7 @@ Module.register("calendar", {
 
 		// for backward compatibility titleReplace
 		if (typeof this.config.titleReplace !== "undefined") {
-			Log.warn("Deprecation warning: Please consider upgrading your calendar titleReplace configuration to customEvents.");
+			Log.warn("[calendar] Deprecation warning: Please consider upgrading your calendar titleReplace configuration to customEvents.");
 			for (const [titlesearchstr, titlereplacestr] of Object.entries(this.config.titleReplace)) {
 				this.config.customEvents.push({ keyword: ".*", transform: { search: titlesearchstr, replace: titlereplacestr } });
 			}
@@ -168,12 +166,10 @@ Module.register("calendar", {
 
 		this.selfUpdate();
 	},
-	notificationReceived (notification, payload, sender) {
 
+	notificationReceived (notification, payload) {
 		if (notification === "FETCH_CALENDAR") {
-			if (this.hasCalendarURL(payload.url)) {
-				this.sendSocketNotification(notification, { url: payload.url, id: this.identifier });
-			}
+			this.sendSocketNotification(notification, { url: payload.url, id: this.identifier });
 		}
 	},
 
@@ -185,29 +181,41 @@ Module.register("calendar", {
 		}
 
 		if (notification === "CALENDAR_EVENTS") {
-			if (this.hasCalendarURL(payload.url)) {
-				this.calendarData[payload.url] = payload.events;
-				this.error = null;
-				this.loaded = true;
+			// have we received events for this url
+			if (!this.calendarData[payload.url]) {
+				// no, setup the structure to hold the info
+				this.calendarData[payload.url] = { events: null, checksum: null };
+			}
+			// save the event list
+			this.calendarData[payload.url].events = payload.events;
 
-				if (this.config.broadcastEvents) {
-					this.broadcastEvents();
-				}
+			this.error = null;
+			this.loaded = true;
 
-				if (!this.config.updateOnFetch) {
-					if (this.calendarDisplayer[payload.url] === undefined) {
-						// calendar will never displayed, so display it
-						this.updateDom(this.config.animationSpeed);
-						// set this calendar as displayed
-						this.calendarDisplayer[payload.url] = true;
-					} else {
-						Log.debug("[Calendar] DOM not updated waiting self update()");
-					}
-					return;
+			if (this.config.broadcastEvents) {
+				this.broadcastEvents();
+			}
+			// if the checksum is the same
+			if (this.calendarData[payload.url].checksum === payload.checksum) {
+				// then don't update the UI
+				return;
+			}
+			// haven't seen or the checksum is different
+			this.calendarData[payload.url].checksum = payload.checksum;
+
+			if (!this.config.updateOnFetch) {
+				if (this.calendarDisplayer[payload.url] === undefined) {
+					// calendar will never displayed, so display it
+					this.updateDom(this.config.animationSpeed);
+					// set this calendar as displayed
+					this.calendarDisplayer[payload.url] = true;
+				} else {
+					Log.debug("[calendar] DOM not updated waiting self update()");
 				}
+				return;
 			}
 		} else if (notification === "CALENDAR_ERROR") {
-			let error_message = this.translate(payload.error_type);
+			const error_message = this.translate(payload.error_type);
 			this.error = this.translate("MODULE_CONFIG_ERROR", { MODULE_NAME: this.name, ERROR: error_message });
 			this.loaded = true;
 		}
@@ -217,7 +225,6 @@ Module.register("calendar", {
 
 	// Override dom generator.
 	getDom () {
-		const ONE_SECOND = 1000; // 1,000 milliseconds
 		const events = this.createEventList(true);
 		const wrapper = document.createElement("table");
 		wrapper.className = this.config.tableClass;
@@ -308,15 +315,12 @@ Module.register("calendar", {
 				}
 
 				const symbolClass = this.symbolClassForUrl(event.url);
-				symbolWrapper.className = `symbol align-right ${symbolClass}`;
+				symbolWrapper.className = `symbol ${symbolClass}`;
 
 				const symbols = this.symbolsForEvent(event);
-				symbols.forEach((s, index) => {
+				symbols.forEach((s) => {
 					const symbol = document.createElement("span");
 					symbol.className = s;
-					if (index > 0) {
-						symbol.style.paddingLeft = "5px";
-					}
 					symbolWrapper.appendChild(symbol);
 				});
 				eventWrapper.appendChild(symbolWrapper);
@@ -336,7 +340,9 @@ Module.register("calendar", {
 					const thisYear = eventStartDateMoment.year(),
 						yearDiff = thisYear - event.firstYear;
 
-					repeatingCountTitle = `, ${yearDiff} ${repeatingCountTitle}`;
+					if (yearDiff > 0) {
+						repeatingCountTitle = `, ${yearDiff} ${repeatingCountTitle}`;
+					}
 				}
 			}
 
@@ -344,8 +350,8 @@ Module.register("calendar", {
 
 			// Color events if custom color or eventClass are specified, transform title if required
 			if (this.config.customEvents.length > 0) {
-				for (let ev in this.config.customEvents) {
-					let needle = new RegExp(this.config.customEvents[ev].keyword, "gi");
+				for (const ev in this.config.customEvents) {
+					const needle = new RegExp(this.config.customEvents[ev].keyword, "gi");
 					if (needle.test(event.title)) {
 						if (typeof this.config.customEvents[ev].transform === "object") {
 							transformedTitle = CalendarUtils.titleTransform(transformedTitle, [this.config.customEvents[ev].transform]);
@@ -378,32 +384,7 @@ Module.register("calendar", {
 			}
 
 			if (this.config.timeFormat === "dateheaders") {
-				if (this.config.flipDateHeaderTitle) eventWrapper.appendChild(titleWrapper);
-
-				if (event.fullDayEvent) {
-					titleWrapper.colSpan = "2";
-					titleWrapper.classList.add("align-left");
-				} else {
-					const timeWrapper = document.createElement("td");
-					timeWrapper.className = `time light ${this.config.flipDateHeaderTitle ? "align-right " : "align-left "}${this.timeClassForUrl(event.url)}`;
-					timeWrapper.style.paddingLeft = "2px";
-					timeWrapper.style.textAlign = this.config.flipDateHeaderTitle ? "right" : "left";
-					timeWrapper.innerHTML = eventStartDateMoment.format("LT");
-
-					// Add endDate to dataheaders if showEnd is enabled
-					if (this.config.showEnd) {
-						if (this.config.showEndsOnlyWithDuration && event.startDate === event.endDate) {
-							// no duration here, don't display end
-						} else {
-							timeWrapper.innerHTML += ` - ${CalendarUtils.capFirst(eventEndDateMoment.format("LT"))}`;
-						}
-					}
-
-					eventWrapper.appendChild(timeWrapper);
-
-					if (!this.config.flipDateHeaderTitle) titleWrapper.classList.add("align-right");
-				}
-				if (!this.config.flipDateHeaderTitle) eventWrapper.appendChild(titleWrapper);
+				this.renderDateHeadersEventTime(eventWrapper, titleWrapper, event, eventStartDateMoment, eventEndDateMoment);
 			} else {
 				const timeWrapper = document.createElement("td");
 
@@ -411,106 +392,11 @@ Module.register("calendar", {
 				const now = moment();
 
 				if (this.config.timeFormat === "absolute") {
-					// Use dateFormat
-					timeWrapper.innerHTML = CalendarUtils.capFirst(eventStartDateMoment.format(this.config.dateFormat));
-					// Add end time if showEnd
-					if (this.config.showEnd) {
-						// and has a duation
-						if (event.startDate !== event.endDate) {
-							timeWrapper.innerHTML += "-";
-							timeWrapper.innerHTML += CalendarUtils.capFirst(eventEndDateMoment.format(this.config.dateEndFormat));
-						}
-					}
-
-					// For full day events we use the fullDayEventDateFormat
-					if (event.fullDayEvent) {
-						//subtract one second so that fullDayEvents end at 23:59:59, and not at 0:00:00 one the next day
-						eventEndDateMoment.subtract(1, "second");
-						timeWrapper.innerHTML = CalendarUtils.capFirst(eventStartDateMoment.format(this.config.fullDayEventDateFormat));
-						// only show end if requested and allowed and the dates are different
-						if (this.config.showEnd && !this.config.showEndsOnlyWithDuration && !eventStartDateMoment.isSame(eventEndDateMoment, "d")) {
-							timeWrapper.innerHTML += "-";
-							timeWrapper.innerHTML += CalendarUtils.capFirst(eventEndDateMoment.format(this.config.fullDayEventDateFormat));
-						} else if (!eventStartDateMoment.isSame(eventEndDateMoment, "d") && eventStartDateMoment.isBefore(now)) {
-							timeWrapper.innerHTML = CalendarUtils.capFirst(now.format(this.config.fullDayEventDateFormat));
-						}
-					} else if (this.config.getRelative > 0 && eventStartDateMoment.isBefore(now)) {
-						// Ongoing and getRelative is set
-						timeWrapper.innerHTML = CalendarUtils.capFirst(
-							this.translate("RUNNING", {
-								fallback: `${this.translate("RUNNING")} {timeUntilEnd}`,
-								timeUntilEnd: eventEndDateMoment.fromNow(true)
-							})
-						);
-					} else if (this.config.urgency > 0 && eventStartDateMoment.diff(now, "d") < this.config.urgency) {
-						// Within urgency days
-						timeWrapper.innerHTML = CalendarUtils.capFirst(eventStartDateMoment.fromNow());
-					}
-					if (event.fullDayEvent && this.config.nextDaysRelative) {
-						// Full days events within the next two days
-						if (event.today) {
-							timeWrapper.innerHTML = CalendarUtils.capFirst(this.translate("TODAY"));
-						} else if (event.yesterday) {
-							timeWrapper.innerHTML = CalendarUtils.capFirst(this.translate("YESTERDAY"));
-						} else if (event.tomorrow) {
-							timeWrapper.innerHTML = CalendarUtils.capFirst(this.translate("TOMORROW"));
-						} else if (event.dayAfterTomorrow) {
-							if (this.translate("DAYAFTERTOMORROW") !== "DAYAFTERTOMORROW") {
-								timeWrapper.innerHTML = CalendarUtils.capFirst(this.translate("DAYAFTERTOMORROW"));
-							}
-						}
-					}
+					timeWrapper.innerHTML = this.buildAbsoluteTimeText(event, eventStartDateMoment, eventEndDateMoment, now);
 				} else {
-					// Show relative times
-					if (eventStartDateMoment.isSameOrAfter(now) || (event.fullDayEvent && eventEndDateMoment.diff(now, "days") === 0)) {
-						// Use relative time
-						if (!this.config.hideTime && !event.fullDayEvent) {
-							Log.debug("event not hidden and not fullday");
-							timeWrapper.innerHTML = `${CalendarUtils.capFirst(eventStartDateMoment.calendar(null, { sameElse: this.config.dateFormat }))}`;
-						} else {
-							Log.debug("event full day or hidden");
-							timeWrapper.innerHTML = `${CalendarUtils.capFirst(
-								eventStartDateMoment.calendar(null, {
-									sameDay: this.config.showTimeToday ? "LT" : `[${this.translate("TODAY")}]`,
-									nextDay: `[${this.translate("TOMORROW")}]`,
-									nextWeek: "dddd",
-									sameElse: event.fullDayEvent ? this.config.fullDayEventDateFormat : this.config.dateFormat
-								})
-							)}`;
-						}
-						if (event.fullDayEvent) {
-							// Full days events within the next two days
-							if (event.today || (event.fullDayEvent && eventEndDateMoment.diff(now, "days") === 0)) {
-								timeWrapper.innerHTML = CalendarUtils.capFirst(this.translate("TODAY"));
-							} else if (event.dayBeforeYesterday) {
-								if (this.translate("DAYBEFOREYESTERDAY") !== "DAYBEFOREYESTERDAY") {
-									timeWrapper.innerHTML = CalendarUtils.capFirst(this.translate("DAYBEFOREYESTERDAY"));
-								}
-							} else if (event.yesterday) {
-								timeWrapper.innerHTML = CalendarUtils.capFirst(this.translate("YESTERDAY"));
-							} else if (event.tomorrow) {
-								timeWrapper.innerHTML = CalendarUtils.capFirst(this.translate("TOMORROW"));
-							} else if (event.dayAfterTomorrow) {
-								if (this.translate("DAYAFTERTOMORROW") !== "DAYAFTERTOMORROW") {
-									timeWrapper.innerHTML = CalendarUtils.capFirst(this.translate("DAYAFTERTOMORROW"));
-								}
-							}
-							Log.info("event fullday");
-						} else if (eventStartDateMoment.diff(now, "h") < this.config.getRelative) {
-							Log.info("not full day but within getrelative size");
-							// If event is within getRelative hours, display 'in xxx' time format or moment.fromNow()
-							timeWrapper.innerHTML = `${CalendarUtils.capFirst(eventStartDateMoment.fromNow())}`;
-						}
-					} else {
-						// Ongoing event
-						timeWrapper.innerHTML = CalendarUtils.capFirst(
-							this.translate("RUNNING", {
-								fallback: `${this.translate("RUNNING")} {timeUntilEnd}`,
-								timeUntilEnd: eventEndDateMoment.fromNow(true)
-							})
-						);
-					}
+					timeWrapper.innerHTML = this.buildRelativeTimeText(event, eventStartDateMoment, eventEndDateMoment, now);
 				}
+
 				timeWrapper.className = `time light ${this.timeClassForUrl(event.url)}`;
 				eventWrapper.appendChild(timeWrapper);
 			}
@@ -571,21 +457,6 @@ Module.register("calendar", {
 	},
 
 	/**
-	 * Checks if this config contains the calendar url.
-	 * @param {string} url The calendar url
-	 * @returns {boolean} True if the calendar config contains the url, False otherwise
-	 */
-	hasCalendarURL (url) {
-		for (const calendar of this.config.calendars) {
-			if (calendar.url === url) {
-				return true;
-			}
-		}
-
-		return false;
-	},
-
-	/**
 	 * converts the given timestamp to a moment with a timezone
 	 * @param {number} timestamp timestamp from an event
 	 * @returns {moment.Moment} moment with a timezone
@@ -595,22 +466,35 @@ Module.register("calendar", {
 	},
 
 	/**
+	 * Sets the relative day flags (today, yesterday, ...) on an event based on its day.
+	 * @param {object} event The event to flag.
+	 * @param {moment.Moment} dayMoment The day the event belongs to.
+	 * @param {moment.Moment} now The current moment.
+	 */
+	setRelativeDayFlags (event, dayMoment, now) {
+		event.today = dayMoment.isSame(now, "d");
+		event.dayBeforeYesterday = dayMoment.isSame(now.clone().subtract(2, "days"), "d");
+		event.yesterday = dayMoment.isSame(now.clone().subtract(1, "days"), "d");
+		event.tomorrow = dayMoment.isSame(now.clone().add(1, "days"), "d");
+		event.dayAfterTomorrow = dayMoment.isSame(now.clone().add(2, "days"), "d");
+	},
+
+	/**
 	 * Creates the sorted list of all events.
 	 * @param {boolean} limitNumberOfEntries Whether to filter returned events for display.
 	 * @returns {object[]} Array with events.
 	 */
 	createEventList (limitNumberOfEntries) {
-		let now = moment();
-		let today = now.clone().startOf("day");
-		let future = now.clone().startOf("day").add(this.config.maximumNumberOfDays, "days");
+		const now = moment();
+		const future = now.clone().startOf("day").add(this.config.maximumNumberOfDays, "days");
 
 		let events = [];
 
 		for (const calendarUrl in this.calendarData) {
-			const calendar = this.calendarData[calendarUrl];
-			let remainingEntries = this.maximumEntriesForUrl(calendarUrl);
-			let maxPastDaysCompare = now.clone().subtract(this.maximumPastDaysForUrl(calendarUrl), "days");
-			let by_url_calevents = [];
+			const calendar = this.calendarData[calendarUrl].events;
+			const remainingEntries = this.maximumEntriesForUrl(calendarUrl);
+			const maxPastDaysCompare = now.clone().subtract(this.maximumPastDaysForUrl(calendarUrl), "days");
+			const by_url_calevents = [];
 			for (const e in calendar) {
 				const event = JSON.parse(JSON.stringify(calendar[e])); // clone object
 				const eventStartDateMoment = this.timestampToMoment(event.startDate);
@@ -633,45 +517,38 @@ Module.register("calendar", {
 				}
 
 				event.url = calendarUrl;
-				event.today = eventStartDateMoment.isSame(now, "d");
-				event.dayBeforeYesterday = eventStartDateMoment.isSame(now.clone().subtract(2, "days"), "d");
-				event.yesterday = eventStartDateMoment.isSame(now.clone().subtract(1, "days"), "d");
-				event.tomorrow = eventStartDateMoment.isSame(now.clone().add(1, "days"), "d");
-				event.dayAfterTomorrow = eventStartDateMoment.isSame(now.clone().add(2, "days"), "d");
+				this.setRelativeDayFlags(event, eventStartDateMoment, now);
 
 				/*
-				 * if sliceMultiDayEvents is set to true, multiday events (events exceeding at least one midnight) are sliced into days,
-				 * otherwise, esp. in dateheaders mode it is not clear how long these events are.
+				 * If sliceMultiDayEvents is enabled, an event spanning several calendar days is split into one entry per day.
+				 * Otherwise, esp. in dateheaders mode, it is not clear how long these events are.
+				 * dayCount is the number of calendar days the event touches (an end exactly at midnight does not add a day).
 				 */
-				const maxCount = eventEndDateMoment.diff(eventStartDateMoment, "days");
-				if (this.config.sliceMultiDayEvents && maxCount > 1) {
+				const eventStartDay = eventStartDateMoment.clone().startOf("day");
+				const eventEndDay = eventEndDateMoment.clone().startOf("day");
+				const endsAtMidnight = !eventEndDateMoment.isAfter(eventEndDay);
+				const dayCount = eventEndDay.diff(eventStartDay, "days") + (endsAtMidnight ? 0 : 1);
+				if (this.config.sliceMultiDayEvents && dayCount > 1) {
 					const splitEvents = [];
-					let midnight
-						= eventStartDateMoment
-							.clone()
-							.startOf("day")
-							.add(1, "day")
-							.endOf("day");
-					let count = 1;
-					while (eventEndDateMoment.isAfter(midnight)) {
-						const thisEvent = JSON.parse(JSON.stringify(event)); // clone object
-						thisEvent.today = this.timestampToMoment(thisEvent.startDate).isSame(now, "d");
-						thisEvent.tomorrow = this.timestampToMoment(thisEvent.startDate).isSame(now.clone().add(1, "days"), "d");
-						thisEvent.endDate = midnight.clone().subtract(1, "day").format("x");
-						thisEvent.title += ` (${count}/${maxCount})`;
-						splitEvents.push(thisEvent);
+					// Each slice covers one day: it starts at the event start (first slice) or midnight,
+					// and ends at the event end (last slice) or one millisecond before the next midnight.
+					let sliceStart = eventStartDateMoment.clone();
 
-						event.startDate = midnight.format("x");
-						count += 1;
-						midnight = midnight.clone().add(1, "day").endOf("day"); // next day
+					for (let dayNumber = 1; dayNumber <= dayCount; dayNumber++) {
+						const isLastSlice = dayNumber === dayCount;
+						const nextMidnight = sliceStart.clone().startOf("day").add(1, "day");
+
+						const slice = JSON.parse(JSON.stringify(event)); // clone object
+						slice.startDate = sliceStart.format("x");
+						slice.endDate = isLastSlice ? event.endDate : nextMidnight.clone().subtract(1, "millisecond").format("x");
+						slice.title = `${event.title} (${dayNumber}/${dayCount})`;
+						this.setRelativeDayFlags(slice, sliceStart, now);
+						splitEvents.push(slice);
+
+						sliceStart = nextMidnight;
 					}
-					// Last day
-					event.title += ` (${count}/${maxCount})`;
-					event.today += this.timestampToMoment(event.startDate).isSame(now, "d");
-					event.tomorrow = this.timestampToMoment(event.startDate).isSame(now.clone().add(1, "days"), "d");
-					splitEvents.push(event);
 
-					for (let splitEvent of splitEvents) {
+					for (const splitEvent of splitEvents) {
 						if (this.timestampToMoment(splitEvent.endDate).isAfter(now) && this.timestampToMoment(splitEvent.endDate).isSameOrBefore(future)) {
 							by_url_calevents.push(splitEvent);
 						}
@@ -682,18 +559,18 @@ Module.register("calendar", {
 			}
 			if (limitNumberOfEntries) {
 				// sort entries before clipping
-				by_url_calevents.sort(function (a, b) {
+				by_url_calevents.sort((a, b) => {
 					return a.startDate - b.startDate;
 				});
-				Log.debug(`pushing ${by_url_calevents.length} events to total with room for ${remainingEntries}`);
+				Log.debug(`[calendar] pushing ${by_url_calevents.length} events to total with room for ${remainingEntries}`);
 				events = events.concat(by_url_calevents.slice(0, remainingEntries));
-				Log.debug(`events for calendar=${events.length}`);
+				Log.debug(`[calendar] events for calendar=${events.length}`);
 			} else {
 				events = events.concat(by_url_calevents);
 			}
 		}
-		Log.info(`sorting events count=${events.length}`);
-		events.sort(function (a, b) {
+		Log.info(`[calendar] sorting events count=${events.length}`);
+		events.sort((a, b) => {
 			return a.startDate - b.startDate;
 		});
 
@@ -705,34 +582,28 @@ Module.register("calendar", {
 		 * Limit the number of days displayed
 		 * If limitDays is set > 0, limit display to that number of days
 		 */
-		if (this.config.limitDays > 0) {
-			let newEvents = [];
-			let lastDate = today.clone().subtract(1, "days");
-			let days = 0;
-			for (const ev of events) {
-				let eventDate = this.timestampToMoment(ev.startDate);
+		if (this.config.limitDays > 0 && events.length > 0) { // watch out for initial display before events arrive from helper
+			// Group all events by date, events on the same date will be in a list with the key being the date.
+			const eventsByDate = Object.groupBy(events, (ev) => this.timestampToMoment(ev.startDate).format("YYYY-MM-DD"));
+			const newEvents = [];
+			const currentDate = moment();
+			let daysCollected = 0;
 
-				/*
-				 * if date of event is later than lastdate
-				 * check if we already are showing max unique days
-				 */
-				if (eventDate.isAfter(lastDate)) {
-					// if the only entry in the first day is a full day event that day is not counted as unique
-					if (!this.config.limitDaysNeverSkip && newEvents.length === 1 && days === 1 && newEvents[0].fullDayEvent) {
-						days--;
-					}
-					days++;
-					if (days > this.config.limitDays) {
-						continue;
-					} else {
-						lastDate = eventDate;
-					}
+			while (daysCollected < this.config.limitDays) {
+				const dateStr = currentDate.format("YYYY-MM-DD");
+				// Check if there are events on the currentDate
+				if (eventsByDate[dateStr] && eventsByDate[dateStr].length > 0) {
+					// If there are any events today then get all those events and select the currently active events and the events that are starting later in the day.
+					newEvents.push(...eventsByDate[dateStr].filter((ev) => this.timestampToMoment(ev.endDate).isAfter(moment())));
 				}
-				newEvents.push(ev);
+				// Increment the daysCollected by one to ensure the while loop does not get stuck.
+				daysCollected++;
+				// Search for the next day
+				currentDate.add(1, "day");
 			}
 			events = newEvents;
 		}
-		Log.info(`slicing events total maxcount=${this.config.maximumEntries}`);
+		Log.info(`[calendar] slicing events total maxCount=${this.config.maximumEntries}`);
 		return events.slice(0, this.config.maximumEntries);
 	},
 
@@ -786,12 +657,12 @@ Module.register("calendar", {
 		}
 
 		// If custom symbol is set, replace event symbol
-		for (let ev of this.config.customEvents) {
+		for (const ev of this.config.customEvents) {
 			if (typeof ev.symbol !== "undefined" && ev.symbol !== "") {
-				let needle = new RegExp(ev.keyword, "gi");
+				const needle = new RegExp(ev.keyword, "gi");
 				if (needle.test(event.title)) {
-					// Get the default prefix for this class name and add to the custom symbol provided
-					const className = this.getCalendarProperty(event.url, "symbolClassName", this.config.defaultSymbolClassName);
+					// Get the class name from the custom event or fall back to the calendar configuration
+					const className = ev.symbolClassName || this.getCalendarProperty(event.url, "symbolClassName", this.config.defaultSymbolClassName);
 					symbols[0] = className + ev.symbol;
 					break;
 				}
@@ -803,10 +674,230 @@ Module.register("calendar", {
 
 	mergeUnique (arr1, arr2) {
 		return arr1.concat(
-			arr2.filter(function (item) {
+			arr2.filter((item) => {
 				return arr1.indexOf(item) === -1;
 			})
 		);
+	},
+
+	createDateHeadersTimeWrapper (url) {
+		const timeWrapper = document.createElement("td");
+		timeWrapper.className = `time light ${this.config.flipDateHeaderTitle ? "align-right " : "align-left "}${this.timeClassForUrl(url)}`;
+		timeWrapper.style.paddingLeft = "2px";
+		timeWrapper.style.textAlign = this.config.flipDateHeaderTitle ? "right" : "left";
+		return timeWrapper;
+	},
+
+	hasEventDuration (event) {
+		return event.startDate !== event.endDate;
+	},
+
+	shouldShowDateHeadersTimedEnd (event) {
+		return this.config.showEnd && (!this.config.showEndsOnlyWithDuration || this.hasEventDuration(event));
+	},
+
+	shouldShowRelativeTimedEnd (event) {
+		return !this.config.hideTime && this.config.showEnd && (!this.config.showEndsOnlyWithDuration || this.hasEventDuration(event));
+	},
+
+	getAdjustedFullDayEndMoment (endMoment) {
+		return endMoment.clone().subtract(1, "second");
+	},
+
+	renderDateHeadersEventTime (eventWrapper, titleWrapper, event, eventStartDateMoment, eventEndDateMoment) {
+		if (this.config.flipDateHeaderTitle) eventWrapper.appendChild(titleWrapper);
+
+		if (event.fullDayEvent) {
+			const adjustedEndMoment = this.getAdjustedFullDayEndMoment(eventEndDateMoment);
+			if (this.config.showEnd && !this.config.showEndsOnlyWithDuration && !eventStartDateMoment.isSame(adjustedEndMoment, "d")) {
+				const timeWrapper = this.createDateHeadersTimeWrapper(event.url);
+				timeWrapper.innerHTML = `-${CalendarUtils.capFirst(adjustedEndMoment.format(this.config.fullDayEventDateFormat))}`;
+				eventWrapper.appendChild(timeWrapper);
+				if (!this.config.flipDateHeaderTitle) titleWrapper.classList.add("align-right");
+			} else {
+				titleWrapper.colSpan = "2";
+				titleWrapper.classList.add("align-left");
+			}
+		} else {
+			const timeWrapper = this.createDateHeadersTimeWrapper(event.url);
+			timeWrapper.innerHTML = eventStartDateMoment.format("LT");
+
+			// In dateheaders mode, keep the end as time-only to avoid redundant date info under a date header.
+			if (this.shouldShowDateHeadersTimedEnd(event)) {
+				timeWrapper.innerHTML += `-${CalendarUtils.capFirst(eventEndDateMoment.format("LT"))}`;
+			}
+
+			eventWrapper.appendChild(timeWrapper);
+			if (!this.config.flipDateHeaderTitle) titleWrapper.classList.add("align-right");
+		}
+
+		if (!this.config.flipDateHeaderTitle) eventWrapper.appendChild(titleWrapper);
+	},
+
+	buildAbsoluteTimeText (event, eventStartDateMoment, eventEndDateMoment, now) {
+		let timeText = CalendarUtils.capFirst(eventStartDateMoment.format(this.config.dateFormat));
+
+		if (this.config.showEnd && (!this.config.showEndsOnlyWithDuration || this.hasEventDuration(event))) {
+			const sameDay = this.isSameDay(eventStartDateMoment, eventEndDateMoment);
+			if (sameDay && !this.dateFormatIncludesTime()) {
+				timeText += `, ${eventStartDateMoment.format("LT")}`;
+			}
+			timeText += `-${this.formatTimedEventEnd(eventStartDateMoment, eventEndDateMoment)}`;
+		}
+
+		if (event.fullDayEvent) {
+			const adjustedEndMoment = this.getAdjustedFullDayEndMoment(eventEndDateMoment);
+			timeText = CalendarUtils.capFirst(eventStartDateMoment.format(this.config.fullDayEventDateFormat));
+
+			if (this.config.showEnd && !this.config.showEndsOnlyWithDuration && !eventStartDateMoment.isSame(adjustedEndMoment, "d")) {
+				timeText += `-${CalendarUtils.capFirst(adjustedEndMoment.format(this.config.fullDayEventDateFormat))}`;
+			} else if (!eventStartDateMoment.isSame(adjustedEndMoment, "d") && eventStartDateMoment.isBefore(now)) {
+				timeText = CalendarUtils.capFirst(now.format(this.config.fullDayEventDateFormat));
+			}
+
+			if (this.config.nextDaysRelative) {
+				let relativeLabel = false;
+				if (event.today) {
+					timeText = CalendarUtils.capFirst(this.translate("TODAY"));
+					relativeLabel = true;
+				} else if (event.yesterday) {
+					timeText = CalendarUtils.capFirst(this.translate("YESTERDAY"));
+					relativeLabel = true;
+				} else if (event.tomorrow) {
+					timeText = CalendarUtils.capFirst(this.translate("TOMORROW"));
+					relativeLabel = true;
+				} else if (event.dayAfterTomorrow && this.translate("DAYAFTERTOMORROW") !== "DAYAFTERTOMORROW") {
+					timeText = CalendarUtils.capFirst(this.translate("DAYAFTERTOMORROW"));
+					relativeLabel = true;
+				}
+
+				if (relativeLabel && this.config.showEnd && !this.config.showEndsOnlyWithDuration && !eventStartDateMoment.isSame(adjustedEndMoment, "d")) {
+					timeText += `-${CalendarUtils.capFirst(adjustedEndMoment.format(this.config.fullDayEventDateFormat))}`;
+				}
+			}
+
+			return timeText;
+		}
+
+		if (this.config.getRelative > 0 && eventStartDateMoment.isBefore(now)) {
+			return CalendarUtils.capFirst(
+				this.translate("RUNNING", {
+					fallback: `${this.translate("RUNNING")} {timeUntilEnd}`,
+					timeUntilEnd: eventEndDateMoment.fromNow(true)
+				})
+			);
+		}
+
+		if (this.config.urgency > 0 && eventStartDateMoment.diff(now, "d") < this.config.urgency) {
+			return CalendarUtils.capFirst(eventStartDateMoment.fromNow());
+		}
+
+		return timeText;
+	},
+
+	buildRelativeTimeText (event, eventStartDateMoment, eventEndDateMoment, now) {
+		if (eventStartDateMoment.isSameOrAfter(now) || (event.fullDayEvent && eventEndDateMoment.diff(now, "days") === 0)) {
+			let timeText;
+
+			if (!this.config.hideTime && !event.fullDayEvent) {
+				Log.debug("[calendar] event not hidden and not fullday");
+				timeText = `${CalendarUtils.capFirst(eventStartDateMoment.calendar(null, { sameElse: this.config.dateFormat }))}`;
+			} else {
+				Log.debug("[calendar] event full day or hidden");
+				timeText = `${CalendarUtils.capFirst(
+					eventStartDateMoment.calendar(null, {
+						sameDay: this.config.showTimeToday ? "LT" : `[${this.translate("TODAY")}]`,
+						nextDay: `[${this.translate("TOMORROW")}]`,
+						nextWeek: "dddd",
+						sameElse: event.fullDayEvent ? this.config.fullDayEventDateFormat : this.config.dateFormat
+					})
+				)}`;
+			}
+
+			if (event.fullDayEvent) {
+				if (event.today || (event.fullDayEvent && eventEndDateMoment.diff(now, "days") === 0)) {
+					timeText = CalendarUtils.capFirst(this.translate("TODAY"));
+				} else if (event.dayBeforeYesterday) {
+					if (this.translate("DAYBEFOREYESTERDAY") !== "DAYBEFOREYESTERDAY") {
+						timeText = CalendarUtils.capFirst(this.translate("DAYBEFOREYESTERDAY"));
+					}
+				} else if (event.yesterday) {
+					timeText = CalendarUtils.capFirst(this.translate("YESTERDAY"));
+				} else if (event.tomorrow) {
+					timeText = CalendarUtils.capFirst(this.translate("TOMORROW"));
+				} else if (event.dayAfterTomorrow) {
+					if (this.translate("DAYAFTERTOMORROW") !== "DAYAFTERTOMORROW") {
+						timeText = CalendarUtils.capFirst(this.translate("DAYAFTERTOMORROW"));
+					}
+				}
+
+				if (this.config.showEnd && !this.config.showEndsOnlyWithDuration) {
+					const adjustedEndMoment = this.getAdjustedFullDayEndMoment(eventEndDateMoment);
+					if (!eventStartDateMoment.isSame(adjustedEndMoment, "d")) {
+						timeText += `-${CalendarUtils.capFirst(adjustedEndMoment.format(this.config.fullDayEventDateFormat))}`;
+					}
+				}
+
+				Log.info("[calendar] event fullday");
+			} else if (eventStartDateMoment.diff(now, "h") < this.config.getRelative) {
+				Log.info("[calendar] not full day but within getRelative size");
+				timeText = `${CalendarUtils.capFirst(eventStartDateMoment.fromNow())}`;
+			} else if (this.shouldShowRelativeTimedEnd(event)) {
+				if (this.isSameDay(eventStartDateMoment, eventEndDateMoment)) {
+					const sameElseFormat = this.dateFormatIncludesTime() ? this.config.dateFormat : `${this.config.dateFormat}, LT`;
+					timeText = CalendarUtils.capFirst(
+						eventStartDateMoment.calendar(null, { sameElse: sameElseFormat })
+					);
+				}
+				timeText += `-${this.formatTimedEventEnd(eventStartDateMoment, eventEndDateMoment)}`;
+			}
+
+			return timeText;
+		}
+
+		return CalendarUtils.capFirst(
+			this.translate("RUNNING", {
+				fallback: `${this.translate("RUNNING")} {timeUntilEnd}`,
+				timeUntilEnd: eventEndDateMoment.fromNow(true)
+			})
+		);
+	},
+
+	/**
+	 * Determines whether two moments are on the same day.
+	 * @param {moment.Moment} startMoment The start moment.
+	 * @param {moment.Moment} endMoment The end moment.
+	 * @returns {boolean} True when both moments share the same calendar day.
+	 */
+	isSameDay (startMoment, endMoment) {
+		return startMoment.isSame(endMoment, "d");
+	},
+
+	/**
+	 * Checks whether the configured dateFormat already contains time components.
+	 * @returns {boolean} True when dateFormat includes time tokens.
+	 */
+	dateFormatIncludesTime () {
+		const dateFormatWithoutLiterals = this.config.dateFormat.replace(/\[[^\]]*\]/g, "");
+		const localeDateFormat = moment.localeData();
+		const expandedDateFormat = dateFormatWithoutLiterals.replace(
+			/LTS|LT|LLLL|LLL|LL|L|llll|lll|ll|l/g,
+			(token) => localeDateFormat.longDateFormat(token) || token
+		);
+		const expandedDateFormatWithoutLiterals = expandedDateFormat.replace(/\[[^\]]*\]/g, "");
+		return (/(H{1,2}|h{1,2}|k{1,2}|m{1,2}|s{1,2}|a|A)/).test(expandedDateFormatWithoutLiterals);
+	},
+
+	/**
+	 * Formats a timed event end value.
+	 * Uses time-only for same-day events and dateEndFormat for multi-day events.
+	 * @param {moment.Moment} startMoment The event start moment.
+	 * @param {moment.Moment} endMoment The event end moment.
+	 * @returns {string} The formatted end value.
+	 */
+	formatTimedEventEnd (startMoment, endMoment) {
+		const endFormat = this.isSameDay(startMoment, endMoment) ? "LT" : this.config.dateEndFormat;
+		return CalendarUtils.capFirst(endMoment.format(endFormat));
 	},
 
 	/**
@@ -887,7 +978,7 @@ Module.register("calendar", {
 	 * @param {string} url The calendar url
 	 * @param {string} property The property to look for
 	 * @param {string} defaultValue The value if the property is not found
-	 * @returns {*} The property
+	 * @returns {string} The property
 	 */
 	getCalendarProperty (url, property, defaultValue) {
 		for (const calendar of this.config.calendars) {
@@ -904,7 +995,7 @@ Module.register("calendar", {
 		if (property === "symbol" || property === "recurringSymbol" || property === "fullDaySymbol") {
 			const className = this.getCalendarProperty(url, "symbolClassName", this.config.defaultSymbolClassName);
 			if (p instanceof Array) {
-				let t = [];
+				const t = [];
 				p.forEach((n) => { t.push(className + n); });
 				p = t;
 			}
@@ -920,7 +1011,7 @@ Module.register("calendar", {
 
 	/**
 	 * Broadcasts the events to all other modules for reuse.
-	 * The all events available in one array, sorted on startdate.
+	 * The all events available in one array, sorted on startDate.
 	 */
 	broadcastEvents () {
 		const eventList = this.createEventList(false);
@@ -947,7 +1038,7 @@ Module.register("calendar", {
 		setTimeout(
 			() => {
 				setInterval(() => {
-					Log.debug("[Calendar] self update");
+					Log.debug("[calendar] self update");
 					if (this.config.updateOnFetch) {
 						this.updateDom(1);
 					} else {
