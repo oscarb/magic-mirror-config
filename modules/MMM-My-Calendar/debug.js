@@ -3,8 +3,9 @@
  * use this script with `node debug.js` to test the fetcher without the need
  * of starting the MagicMirror² core. Adjust the values below to your desire.
  */
-// Alias modules mentioned in package.js under _moduleAliases.
-require("module-alias/register");
+// Load internal alias resolver
+require("../../js/alias-resolver");
+const Log = require("logger");
 
 const CalendarFetcher = require("./calendarfetcher");
 
@@ -20,22 +21,20 @@ const auth = {
 	pass: pass
 };
 
-console.log("Create fetcher ...");
+Log.log("Create fetcher ...");
 
 const fetcher = new CalendarFetcher(url, fetchInterval, [], maximumEntries, maximumNumberOfDays, auth);
 
-fetcher.onReceive(function (fetcher) {
-	console.log(fetcher.events());
-	console.log("------------------------------------------------------------");
+fetcher.onReceive((fetcher) => {
+	Log.log(fetcher.events);
 	process.exit(0);
 });
 
-fetcher.onError(function (fetcher, error) {
-	console.log("Fetcher error:");
-	console.log(error);
+fetcher.onError((fetcher, error) => {
+	Log.log("Fetcher error:", error);
 	process.exit(1);
 });
 
 fetcher.startFetch();
 
-console.log("Create fetcher done! ");
+Log.log("Create fetcher done! ");
