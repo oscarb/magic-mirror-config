@@ -85,7 +85,8 @@
 			 config: {
 				showLocation: true,
 				wrapEvents: true,
-				colored: true,
+				coloredText: true,
+				coloredSymbol: true,
 				maximumEntries: 100,
 				maximumNumberOfDays: 7,
 				calendars: [
